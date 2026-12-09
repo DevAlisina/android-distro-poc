@@ -28,41 +28,82 @@ jobs:
       - uses: android-actions/setup-android@v3
         with:
           packages: ''
-      - name: Resolve SDK path
+      - name: Prepare user-owned SDK
         id: sdk
+        shell: bash
         run: |
-          echo "root=$ANDROID_HOME" >> "$GITHUB_OUTPUT"
-          command -v sdkmanager
+          set -euo pipefail
+          original="$ANDROID_HOME"
+          root="$HOME/.cache/distro-android-sdk"
+          mkdir -p "$root/cmdline-tools" "$root/licenses"
+          cp -RL --no-preserve=ownership "$original/cmdline-tools/." "$root/cmdline-tools/"
+          if [ -d "$original/licenses" ]; then
+            cp -RL --no-preserve=ownership "$original/licenses/." "$root/licenses/"
+          fi
+          chmod -R u+rwX "$root"
+          manager="$(find "$root/cmdline-tools" -path '*/bin/sdkmanager' -type f | sort -V | tail -n 1)"
+          test -n "$manager"
+          cli="$(dirname "$manager")"
+          test -x "$cli/avdmanager"
+          echo "root=$root" >> "$GITHUB_OUTPUT"
+          echo "ANDROID_HOME=$root" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$root" >> "$GITHUB_ENV"
+          echo "$cli" >> "$GITHUB_PATH"
+          echo "$root/platform-tools" >> "$GITHUB_PATH"
+          echo "$root/emulator" >> "$GITHUB_PATH"
       - uses: actions/cache/restore@v4
-        id: image-cache
+        id: base-cache
+        with:
+          path: ${{ steps.sdk.outputs.root }}/system-images/android-36/default/x86_64
+          key: ubuntu24-aosp36-default-x86_64-base-v4
+      - uses: actions/cache/restore@v4
+        id: tools-cache
         with:
           path: |
-            ${{ steps.sdk.outputs.root }}/system-images/android-36/default/x86_64
             ${{ steps.sdk.outputs.root }}/emulator
             ${{ steps.sdk.outputs.root }}/platform-tools
             ${{ steps.sdk.outputs.root }}/platforms/android-36
             ${{ steps.sdk.outputs.root }}/build-tools/36.0.0
-          key: aosp36-x86_64-sdk-v3
-      - name: Install image
+          key: ubuntu24-android36-toolchain-v4
+      - name: Install or validate SDK components
+        shell: bash
         run: |
-          sdkmanager --list > /tmp/sdk-packages.txt
-          grep -F "$IMAGE" /tmp/sdk-packages.txt
-          sdkmanager --install "$IMAGE" "platform-tools" "emulator" "platforms;android-36" "build-tools;36.0.0"
-          test -x "$ANDROID_HOME/platform-tools/adb"
+          set -euo pipefail
+          image="$ANDROID_HOME/system-images/android-36/default/x86_64"
+          echo "Base cache hit: ${{ steps.base-cache.outputs.cache-hit }}"
+          echo "Tools cache hit: ${{ steps.tools-cache.outputs.cache-hit }}"
+          if [ ! -s "$image/system.img" ] || [ ! -s "$image/vendor.img" ] || [ ! -s "$image/package.xml" ]; then
+            sdkmanager --sdk_root="$ANDROID_HOME" --install "$IMAGE"
+          fi
+          if [ ! -x "$ANDROID_HOME/platform-tools/adb" ] || [ ! -x "$ANDROID_HOME/emulator/emulator" ] || [ ! -s "$ANDROID_HOME/platforms/android-36/android.jar" ] || [ ! -x "$ANDROID_HOME/build-tools/36.0.0/d8" ] || [ ! -x "$ANDROID_HOME/build-tools/36.0.0/aapt2" ] || [ ! -x "$ANDROID_HOME/build-tools/36.0.0/apksigner" ] || [ ! -x "$ANDROID_HOME/build-tools/36.0.0/zipalign" ]; then
+            sdkmanager --sdk_root="$ANDROID_HOME" --install "platform-tools" "emulator" "platforms;android-36" "build-tools;36.0.0"
+          fi
+          test -s "$image/system.img"
+          test -s "$image/vendor.img"
+          test -s "$image/package.xml"
           test -x "$ANDROID_HOME/emulator/emulator"
-          echo "$ANDROID_HOME/platform-tools" >> "$GITHUB_PATH"
-          echo "$ANDROID_HOME/emulator" >> "$GITHUB_PATH"
+          test -x "$ANDROID_HOME/platform-tools/adb"
+          test -s "$ANDROID_HOME/platforms/android-36/android.jar"
+          for tool in d8 aapt2 apksigner zipalign; do
+            test -x "$ANDROID_HOME/build-tools/36.0.0/$tool"
+          done
+          mkdir -p reports
+          du -sh "$ANDROID_HOME"/system-images "$ANDROID_HOME"/emulator "$ANDROID_HOME"/platform-tools "$ANDROID_HOME"/platforms "$ANDROID_HOME"/build-tools | tee reports/sdk-cache-sizes.txt
           df -h
       - uses: actions/cache/save@v4
-        if: steps.image-cache.outputs.cache-hit != 'true'
+        if: steps.base-cache.outputs.cache-hit != 'true'
+        with:
+          path: ${{ steps.sdk.outputs.root }}/system-images/android-36/default/x86_64
+          key: ubuntu24-aosp36-default-x86_64-base-v4
+      - uses: actions/cache/save@v4
+        if: steps.tools-cache.outputs.cache-hit != 'true'
         with:
           path: |
-            ${{ steps.sdk.outputs.root }}/system-images/android-36/default/x86_64
             ${{ steps.sdk.outputs.root }}/emulator
             ${{ steps.sdk.outputs.root }}/platform-tools
             ${{ steps.sdk.outputs.root }}/platforms/android-36
             ${{ steps.sdk.outputs.root }}/build-tools/36.0.0
-          key: aosp36-x86_64-sdk-v3
+          key: ubuntu24-android36-toolchain-v4
       - name: Install emulator host runtime dependencies
         run: |
           sudo apt-get update
