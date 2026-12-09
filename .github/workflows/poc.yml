@@ -10,6 +10,7 @@ jobs:
     timeout-minutes: 45
     env:
       IMAGE: system-images;android-36;default;x86_64
+      ANDROID_AVD_HOME: ${{ runner.temp }}/android-avds
     steps:
       - uses: actions/checkout@v4
       - name: Disk and virtualization
@@ -73,7 +74,11 @@ jobs:
       - name: Create and verify AVD
         run: |
           mkdir -p reports
-          printf 'no\n' | avdmanager create avd --force --name distro-poc --package "$IMAGE"
+          mkdir -p "$ANDROID_AVD_HOME"
+          printf 'no\n' | avdmanager create avd --force --name distro-poc --package "$IMAGE" --path "$ANDROID_AVD_HOME/distro-poc.avd"
+          test -s "$ANDROID_AVD_HOME/distro-poc.ini"
+          test -s "$ANDROID_AVD_HOME/distro-poc.avd/config.ini"
+          cat "$ANDROID_AVD_HOME/distro-poc.ini"
           avdmanager list avd | tee reports/avds.txt
           grep -E 'Name:[[:space:]]+distro-poc[[:space:]]*$' reports/avds.txt
           test -r /dev/kvm
