@@ -263,6 +263,73 @@ jobs:
           r.update(privileged_app='pass',ordinary_app_denial='pass',modified_emulator_reboot='pass')
           p.write_text(json.dumps(r,indent=2))
           PY
+      - name: Test bounded authorization policy
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p policy-test reports
+          cat > policy-test/PolicyTest.java <<'EOF'
+          import java.util.HashMap;
+          import java.util.Map;
+          import java.util.function.LongSupplier;
+
+          public final class PolicyTest {
+              static final class Policy {
+                  private final Map<Integer, Long> grants = new HashMap<>();
+                  private final LongSupplier clock;
+                  Policy(LongSupplier clock) { this.clock = clock; }
+                  synchronized void approve(int uid, long duration) {
+                      if (duration <= 0 || duration > 60000) throw new IllegalArgumentException();
+                      grants.put(uid, Math.addExact(clock.getAsLong(), duration));
+                  }
+                  synchronized void revoke(int uid) { grants.remove(uid); }
+                  synchronized boolean allowed(int uid, String operation) {
+                      if (!"READ_TEST_STATUS".equals(operation)) return false;
+                      Long end = grants.get(uid);
+                      if (end == null) return false;
+                      if (clock.getAsLong() >= end) {
+                          grants.remove(uid);
+                          return false;
+                      }
+                      return true;
+                  }
+              }
+              static void check(String name, boolean pass) {
+                  System.out.println(name + "=" + (pass ? "pass" : "fail"));
+                  if (!pass) throw new AssertionError(name);
+              }
+              public static void main(String[] args) {
+                  long[] time = {1000};
+                  Policy p = new Policy(() -> time[0]);
+                  int a = 10150, b = 10151;
+                  check("default_denial", !p.allowed(a, "READ_TEST_STATUS"));
+                  p.approve(a, 5000);
+                  check("approved_client", p.allowed(a, "READ_TEST_STATUS"));
+                  check("other_client_denied", !p.allowed(b, "READ_TEST_STATUS"));
+                  check("out_of_scope_denied", !p.allowed(a, "OTHER_OPERATION"));
+                  p.revoke(a);
+                  check("revocation", !p.allowed(a, "READ_TEST_STATUS"));
+                  p.approve(a, 5000);
+                  time[0] += 5000;
+                  check("expiration", !p.allowed(a, "READ_TEST_STATUS"));
+                  check("restart_denial", !new Policy(() -> time[0]).allowed(a, "READ_TEST_STATUS"));
+              }
+          }
+          EOF
+          javac --release 8 -d policy-test policy-test/PolicyTest.java
+          java -cp policy-test PolicyTest | tee reports/authorization-policy.txt
+          adb shell getenforce | grep -Fx Enforcing
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          p=Path('reports/results.json')
+          r=json.loads(p.read_text())
+          r['bounded_authorization_policy_unit_tests']='pass'
+          r['root_authorization']='not_implemented'
+          r['interactive_approval']='not_implemented'
+          r['binder_integration']='not_implemented'
+          p.write_text(json.dumps(r,indent=2))
+          PY
       - name: Collect diagnostics
         if: always()
         run: |
