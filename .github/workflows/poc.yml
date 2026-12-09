@@ -75,8 +75,19 @@ jobs:
           printf 'no\n' | avdmanager create avd --force --name distro-poc --package "$IMAGE"
           command -v adb
           command -v emulator
-          emulator -version
-          emulator -list-avds | grep -Fx distro-poc
+          # Some emulator releases return 1 after printing version information.
+          version_status=0
+          emulator -version > reports/emulator-version.txt 2>&1 || version_status=$?
+          cat reports/emulator-version.txt
+          if [ "$version_status" -ne 0 ]; then
+            grep -F 'Android emulator version' reports/emulator-version.txt
+            echo "::notice::Version command returned $version_status; checking AVD separately"
+          fi
+          emulator -list-avds > reports/avds.txt
+          cat reports/avds.txt
+          tr -d '\r' < reports/avds.txt | grep -Fx distro-poc
+          emulator -accel-check
+
       - name: Boot and verify baseline
         shell: bash
         run: |
@@ -91,8 +102,8 @@ jobs:
           adb shell dumpsys package android > reports/platform-permissions.txt
           adb shell service list > reports/services.txt
           adb shell ps -A > reports/processes.txt
-          adb shell cmd appops help > reports/appops-interface.txt
-          adb shell cmd netpolicy help > reports/network-policy-interface.txt
+          adb shell cmd appops help > reports/appops-interface.txt 2>&1 || true
+          adb shell cmd netpolicy help > reports/network-policy-interface.txt 2>&1 || true
           adb shell cat /proc/self/cgroup > reports/cgroups.txt
           adb shell ls -ld /system/app /system/priv-app > reports/system-layout.txt
           adb shell getprop ro.build.type > reports/build-type.txt
