@@ -37,21 +37,38 @@ jobs:
         with:
           path: |
             ${{ steps.sdk.outputs.root }}/system-images/android-36/default/x86_64
-          key: aosp36-x86_64-base-v2
+            ${{ steps.sdk.outputs.root }}/emulator
+            ${{ steps.sdk.outputs.root }}/platform-tools
+            ${{ steps.sdk.outputs.root }}/platforms/android-36
+            ${{ steps.sdk.outputs.root }}/build-tools/36.0.0
+          key: aosp36-x86_64-sdk-v3
       - name: Install image
         run: |
           sdkmanager --list > /tmp/sdk-packages.txt
           grep -F "$IMAGE" /tmp/sdk-packages.txt
           sdkmanager --install "$IMAGE" "platform-tools" "emulator" "platforms;android-36" "build-tools;36.0.0"
-          printf 'no\n' | avdmanager create avd --force --name distro-poc --package "$IMAGE"
-          command -v adb
-          command -v emulator
+          test -x "$ANDROID_HOME/platform-tools/adb"
+          test -x "$ANDROID_HOME/emulator/emulator"
+          echo "$ANDROID_HOME/platform-tools" >> "$GITHUB_PATH"
+          echo "$ANDROID_HOME/emulator" >> "$GITHUB_PATH"
           df -h
       - uses: actions/cache/save@v4
         if: steps.image-cache.outputs.cache-hit != 'true'
         with:
-          path: ${{ steps.sdk.outputs.root }}/system-images/android-36/default/x86_64
-          key: aosp36-x86_64-base-v2
+          path: |
+            ${{ steps.sdk.outputs.root }}/system-images/android-36/default/x86_64
+            ${{ steps.sdk.outputs.root }}/emulator
+            ${{ steps.sdk.outputs.root }}/platform-tools
+            ${{ steps.sdk.outputs.root }}/platforms/android-36
+            ${{ steps.sdk.outputs.root }}/build-tools/36.0.0
+          key: aosp36-x86_64-sdk-v3
+      - name: Create and verify AVD
+        run: |
+          printf 'no\n' | avdmanager create avd --force --name distro-poc --package "$IMAGE"
+          command -v adb
+          command -v emulator
+          emulator -version
+          emulator -list-avds | grep -Fx distro-poc
       - name: Boot and verify baseline
         shell: bash
         run: |
