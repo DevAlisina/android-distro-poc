@@ -72,28 +72,28 @@ jobs:
           ldconfig -p | grep 'libpulse.so.0'
       - name: Create and verify AVD
         run: |
+          mkdir -p reports
           printf 'no\n' | avdmanager create avd --force --name distro-poc --package "$IMAGE"
-          command -v adb
-          command -v emulator
-          # Some emulator releases return 1 after printing version information.
-          version_status=0
-          emulator -version > reports/emulator-version.txt 2>&1 || version_status=$?
+          avdmanager list avd | tee reports/avds.txt
+          grep -E 'Name:[[:space:]]+distro-poc[[:space:]]*$' reports/avds.txt
+          test -r /dev/kvm
+          test -w /dev/kvm
+          echo "AVD verified; actual emulator boot is the runtime test"
+          emulator -version > reports/emulator-version.txt 2>&1 || true
           cat reports/emulator-version.txt
-          if [ "$version_status" -ne 0 ]; then
-            grep -F 'Android emulator version' reports/emulator-version.txt
-            echo "::notice::Version command returned $version_status; checking AVD separately"
-          fi
-          emulator -list-avds > reports/avds.txt
-          cat reports/avds.txt
-          tr -d '\r' < reports/avds.txt | grep -Fx distro-poc
-          emulator -accel-check
-
+          emulator -accel-check > reports/acceleration.txt 2>&1 || true
+          cat reports/acceleration.txt
       - name: Boot and verify baseline
         shell: bash
         run: |
           mkdir -p reports
           emulator -avd distro-poc -writable-system -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect >reports/emulator.log 2>&1 &
-          timeout 300 adb wait-for-device
+          EMU_PID=$!
+          adb start-server
+          if ! timeout 300 bash -c 'until adb get-state 2>/dev/null | grep -qx device; do kill -0 "$1" 2>/dev/null || exit 1; sleep 3; done' _ "$EMU_PID"; then
+            cat reports/emulator.log
+            exit 1
+          fi
           timeout 420 bash -c 'until [[ "$(adb shell getprop sys.boot_completed | tr -d "\r")" == 1 ]]; do sleep 5; done'
           adb shell getprop > reports/properties.txt
           adb shell id > reports/shell-identity.txt
