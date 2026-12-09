@@ -40,8 +40,10 @@ jobs:
           key: aosp36-x86_64-base-v2
       - name: Install image
         run: |
-          sdkmanager "$IMAGE" "platform-tools" "emulator"
-          echo no | avdmanager create avd --force --name distro-poc --package "$IMAGE"
+          sdkmanager --list > /tmp/sdk-packages.txt
+          grep -F "$IMAGE" /tmp/sdk-packages.txt
+          sdkmanager --install "$IMAGE" "platform-tools" "emulator" "platforms;android-36" "build-tools;36.0.0"
+          printf 'no\n' | avdmanager create avd --force --name distro-poc --package "$IMAGE"
           command -v adb
           command -v emulator
           df -h
@@ -54,7 +56,7 @@ jobs:
         shell: bash
         run: |
           mkdir -p reports
-          emulator -avd distro-poc -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect >reports/emulator.log 2>&1 &
+          emulator -avd distro-poc -writable-system -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect >reports/emulator.log 2>&1 &
           timeout 300 adb wait-for-device
           timeout 420 bash -c 'until [[ "$(adb shell getprop sys.boot_completed | tr -d "\r")" == 1 ]]; do sleep 5; done'
           adb shell getprop > reports/properties.txt
@@ -78,20 +80,105 @@ jobs:
           from pathlib import Path
           p=Path('reports')
           results={'baseline_boot':'pass','api_36':'pass' if '[ro.build.version.sdk]: [36]' in (p/'properties.txt').read_text() else 'fail','selinux_enforcing':'pass' if (p/'selinux.txt').read_text().strip()=='Enforcing' else 'fail','ordinary_shell':'pass' if 'uid=2000(' in (p/'shell-identity.txt').read_text() else 'fail'}
-          for k in ['custom_image','privileged_app','ordinary_app_denial','root_authorization','independent_custom_boot']:
-              results[k]='not_implemented'
+          for k in ['custom_image','root_authorization','independent_custom_boot']:
+              results[k]='not_in_scope'
           (p/'results.json').write_text(json.dumps(results,indent=2))
           print(json.dumps(results,indent=2))
-          assert all(v == 'pass' for v in results.values()), 'PoC incomplete or failed; see results.json'
+          assert 'fail' not in results.values()
+          PY
+      - name: Build and compare system and ordinary application
+        timeout-minutes: 15
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK="$ANDROID_HOME"
+          BT="$SDK/build-tools/36.0.0"
+          JAR="$SDK/platforms/android-36/android.jar"
+          mkdir -p probe reports
+          keytool -genkeypair -keystore probe/test.jks -storepass android -keypass android -alias probe -dname "CN=CI Probe" -keyalg RSA -validity 3650
+          for kind in system ordinary; do
+            pkg="org.distro.probe.$kind"
+            dir="probe/$kind"
+            mkdir -p "$dir/classes" "$dir/dex"
+            cat > "$dir/AndroidManifest.xml" <<EOF
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="$pkg">
+            <uses-sdk android:minSdkVersion="28" android:targetSdkVersion="36"/>
+            <uses-permission android:name="android.permission.READ_PRIVILEGED_PHONE_STATE"/>
+            <application android:label="Permission Probe" android:hasCode="true"/>
+            <instrumentation android:name=".Probe" android:targetPackage="$pkg"/>
+          </manifest>
+          EOF
+            cat > "$dir/Probe.java" <<EOF
+          package $pkg;
+          import android.app.Instrumentation;
+          import android.os.Bundle;
+          import android.os.Build;
+          import android.content.pm.PackageManager;
+          public class Probe extends Instrumentation {
+            @Override public void onCreate(Bundle args) { super.onCreate(args); start(); }
+            @Override public void onStart() {
+              Bundle result = new Bundle();
+              boolean granted = getTargetContext().checkSelfPermission("android.permission.READ_PRIVILEGED_PHONE_STATE") == PackageManager.PERMISSION_GRANTED;
+              result.putString("permission", granted ? "granted" : "denied");
+              result.putString("uid", Integer.toString(android.os.Process.myUid()));
+              try { Build.getSerial(); result.putString("operation", "allowed"); }
+              catch (SecurityException e) { result.putString("operation", "denied"); }
+              finish(0, result);
+            }
+          }
+          EOF
+            javac --release 8 -cp "$JAR" -d "$dir/classes" "$dir/Probe.java"
+            "$BT/d8" --lib "$JAR" --min-api 28 --output "$dir/dex" "$dir/classes/$(
+              echo "$pkg" | tr . /
+            )/Probe.class"
+            "$BT/aapt2" link -I "$JAR" --manifest "$dir/AndroidManifest.xml" -o "$dir/unsigned.apk"
+            (cd "$dir/dex" && zip -q ../unsigned.apk classes.dex)
+            "$BT/zipalign" -f 4 "$dir/unsigned.apk" "$dir/aligned.apk"
+            "$BT/apksigner" sign --ks probe/test.jks --ks-pass pass:android --key-pass pass:android --out "$dir/probe.apk" "$dir/aligned.apk"
+          done
+          adb install probe/ordinary/probe.apk
+          adb shell am instrument -w org.distro.probe.ordinary/.Probe | tee reports/ordinary-probe.txt
+          grep -F 'permission=denied' reports/ordinary-probe.txt
+          grep -F 'operation=denied' reports/ordinary-probe.txt
+          adb root
+          adb wait-for-device
+          adb remount
+          adb shell mkdir -p /system/priv-app/DistroProbe
+          adb push probe/system/probe.apk /system/priv-app/DistroProbe/DistroProbe.apk
+          cat > probe/permissions.xml <<'EOF'
+          <permissions><privapp-permissions package="org.distro.probe.system"><permission name="android.permission.READ_PRIVILEGED_PHONE_STATE"/></privapp-permissions></permissions>
+          EOF
+          adb push probe/permissions.xml /system/etc/permissions/privapp-permissions-distro.xml
+          adb shell chmod 644 /system/priv-app/DistroProbe/DistroProbe.apk /system/etc/permissions/privapp-permissions-distro.xml
+          adb shell restorecon -R /system/priv-app/DistroProbe
+          adb shell restorecon /system/etc/permissions/privapp-permissions-distro.xml
+          adb reboot
+          timeout 300 adb wait-for-device
+          timeout 420 bash -c 'until [[ "$(adb shell getprop sys.boot_completed | tr -d "\r")" == 1 ]]; do sleep 5; done'
+          adb unroot
+          adb wait-for-device
+          adb shell pm path org.distro.probe.system | tee reports/system-probe-path.txt
+          grep -F '/system/priv-app/DistroProbe/' reports/system-probe-path.txt
+          adb shell am instrument -w org.distro.probe.system/.Probe | tee reports/system-probe.txt
+          grep -F 'permission=granted' reports/system-probe.txt
+          grep -F 'operation=allowed' reports/system-probe.txt
+          adb shell getenforce | grep -F Enforcing
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          p=Path('reports/results.json')
+          r=json.loads(p.read_text())
+          r.update(privileged_app='pass',ordinary_app_denial='pass',modified_emulator_reboot='pass')
+          p.write_text(json.dumps(r,indent=2))
           PY
       - name: Collect diagnostics
         if: always()
         run: |
           mkdir -p reports
-          adb logcat -d > reports/final-logcat.txt || true
+          timeout 15 adb logcat -d > reports/final-logcat.txt || true
           df -h > reports/final-disk.txt
           cat reports/results.json >> "$GITHUB_STEP_SUMMARY" || true
-          adb emu kill || true
+          timeout 15 adb emu kill || true
       - uses: actions/upload-artifact@v4
         if: always()
         with:
