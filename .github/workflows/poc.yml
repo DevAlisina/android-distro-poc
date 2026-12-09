@@ -225,9 +225,16 @@ jobs:
           adb shell am instrument -w org.distro.probe.ordinary/.Probe | tee reports/ordinary-probe.txt
           grep -F 'permission=denied' reports/ordinary-probe.txt
           grep -F 'operation=denied' reports/ordinary-probe.txt
+          python3 -c 'import json; from pathlib import Path; p=Path("reports/results.json"); r=json.loads(p.read_text()); r["ordinary_app_denial"]="pass"; p.write_text(json.dumps(r,indent=2))'
           adb root
           adb wait-for-device
-          adb remount
+          adb remount | tee reports/remount-initial.txt
+          adb reboot
+          timeout 300 adb wait-for-device
+          timeout 420 bash -c 'until [[ "$(adb shell getprop sys.boot_completed | tr -d "\r")" == 1 ]]; do sleep 5; done'
+          adb root
+          timeout 60 adb wait-for-device
+          adb remount | tee reports/remount-final.txt
           adb shell mkdir -p /system/priv-app/DistroProbe
           adb push probe/system/probe.apk /system/priv-app/DistroProbe/DistroProbe.apk
           cat > probe/permissions.xml <<'EOF'
