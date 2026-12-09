@@ -1,0 +1,72 @@
+name: Android distribution foundation
+on:
+  push:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  baseline:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      IMAGE: system-images;android-36;default;x86_64
+    steps:
+      - uses: actions/checkout@v4
+      - name: Disk and virtualization
+        run: |
+          df -h
+          free -h
+          test -e /dev/kvm
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ${{ env.ANDROID_HOME }}/system-images/android-36/default/x86_64
+          key: aosp36-x86_64-base-v1
+      - name: Install image
+        run: |
+          sdkmanager "$IMAGE" "platform-tools" "emulator"
+          echo no | avdmanager create avd --force --name distro-poc --package "$IMAGE"
+          df -h
+      - name: Boot and verify baseline
+        shell: bash
+        run: |
+          mkdir -p reports
+          emulator -avd distro-poc -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect >reports/emulator.log 2>&1 &
+          timeout 300 adb wait-for-device
+          timeout 420 bash -c 'until [[ "$(adb shell getprop sys.boot_completed | tr -d "\r")" == 1 ]]; do sleep 5; done'
+          adb shell getprop > reports/properties.txt
+          adb shell id > reports/shell-identity.txt
+          adb shell getenforce > reports/selinux.txt
+          adb shell pm list packages -s > reports/system-packages.txt
+          adb shell dumpsys package android > reports/platform-permissions.txt
+          adb exec-out screencap -p > reports/screen.png
+          adb logcat -d > reports/logcat.txt
+          df -h > reports/disk.txt
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          p=Path('reports')
+          results={'baseline_boot':'pass','api_36':'pass' if '[ro.build.version.sdk]: [36]' in (p/'properties.txt').read_text() else 'fail','selinux_enforcing':'pass' if (p/'selinux.txt').read_text().strip()=='Enforcing' else 'fail','ordinary_shell':'pass' if 'uid=2000(' in (p/'shell-identity.txt').read_text() else 'fail'}
+          for k in ['custom_image','privileged_app','ordinary_app_denial','root_authorization','independent_custom_boot']:
+              results[k]='not_implemented'
+          (p/'results.json').write_text(json.dumps(results,indent=2))
+          print(json.dumps(results,indent=2))
+          assert 'fail' not in results.values()
+          PY
+      - name: Collect diagnostics
+        if: always()
+        run: |
+          mkdir -p reports
+          adb logcat -d > reports/final-logcat.txt || true
+          df -h > reports/final-disk.txt
+          cat reports/results.json >> "$GITHUB_STEP_SUMMARY" || true
+          adb emu kill || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: android-foundation-report
+          path: reports/
+          retention-days: 7
